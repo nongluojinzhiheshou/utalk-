@@ -1,0 +1,120 @@
+// ==UserScript==
+// @name         Utalk 自动完成助手（只求完成度）
+// @namespace    local.utalk.complete
+// @version      1.0
+// @description  自动执行端：自动上报当前页面结构，并实时热加载本机规则文件；无需手动点任何按钮。
+// @match        https://ucontent.unipus.cn/*
+// @match        https://*.unipus.cn/*
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+  if (window.top !== window.self) return;
+
+  const BASE = 'http://127.0.0.1:8766';
+  const state = window.__utalkState || (window.__utalkState = {});
+
+  function post(path, body, cb) {
+    try {
+      GM_xmlhttpRequest({
+        method: 'POST', url: BASE + path,
+        data: typeof body === 'string' ? body : JSON.stringify(body),
+        headers: { 'Content-Type': 'text/plain' }, timeout: 4000,
+        onload: r => cb && cb(r.responseText), onerror: () => cb && cb(null), ontimeout: () => cb && cb(null)
+      });
+    } catch (e) { cb && cb(null); }
+  }
+  function get(path, cb) {
+    try {
+      GM_xmlhttpRequest({
+        method: 'GET', url: BASE + path, timeout: 4000,
+        onload: r => cb && cb(r.responseText), onerror: () => cb && cb(null), ontimeout: () => cb && cb(null)
+      });
+    } catch (e) { cb && cb(null); }
+  }
+
+  function norm(t) { return (t || '').replace(/\s+/g, ' ').trim(); }
+  function vis(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+  }
+  function rct(el) { const r = el.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; }
+  function cn(el) { return (el.className && typeof el.className === 'string') ? el.className.slice(0, 100) : ''; }
+
+  const U = {
+    q: (s, r) => (r || document).querySelector(s),
+    qa: (s, r) => Array.from((r || document).querySelectorAll(s)),
+    norm, vis, rct, cn,
+    click(el, tag) {
+      if (!el) return false;
+      try { el.click(); } catch (e) {}
+      console.log('[Utalk] click', tag || norm(el.innerText).slice(0, 24));
+      return true;
+    },
+    setVal(el, val) {
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+        setter.call(el, val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+        return;
+      }
+      el.focus();
+      try {
+        const sel = window.getSelection();
+        const rg = document.createRange();
+        rg.selectNodeContents(el);
+        sel.removeAllRanges(); sel.addRange(rg);
+        document.execCommand('insertText', false, val);
+      } catch (e) { el.innerText = val; }
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: val }));
+    },
+    log: (...a) => console.log('[Utalk]', ...a)
+  };
+
+  function snap(note) {
+    const tabs = U.qa('[class*="tabItem"]').map(el => ({ t: norm(el.innerText), c: cn(el), a: /active/.test(el.className), r: rct(el) }));
+    const side = /^(Talk about|Take the|Deal with|Meet new|Bump into|Attend|Get to know|Learn about|Give advice|Introduce|Invite|Count |Go to|Go for|Hear back|Feel |Wait to|See the|Change an|Run across|Debate |Ask for|校园情景口语|四六级)/;
+    const btns = U.qa('button, a, [role="button"]').filter(vis).map(el => ({ t: norm(el.innerText).slice(0, 26), c: cn(el), id: el.id || '', r: rct(el), dis: !!el.disabled, aria: el.getAttribute('aria-label') || '' })).filter(b => !side.test(b.t));
+    const flds = U.qa('textarea, input, select, [contenteditable], iframe, [role="textbox"]').map(el => ({ tag: el.tagName, type: el.type || '', c: cn(el), ce: el.hasAttribute('contenteditable') ? (el.getAttribute('contenteditable') || '') : null, v: !!vis(el), ro: !!el.readOnly, ph: el.getAttribute('placeholder') || '', len: (typeof el.value === 'string') ? el.value.length : 0, r: rct(el), src: (el.getAttribute('src') || '').slice(0, 80) })).slice(0, 40);
+    const root = document.querySelector('#root') || document.body;
+    return { at: Date.now(), href: location.href, hash: location.hash, note: note || '', tabs, btns: btns.slice(0, 28), flds, text: (document.body.innerText || '').slice(0, 2500), html: (root.innerHTML || '').slice(0, 150000) };
+  }
+
+  let lastKey = '';
+  function tickSend(force) {
+    const active = U.qa('[class*="tabItem"].active').map(e => norm(e.innerText)).join(',');
+    const key = location.hash + '|' + document.querySelectorAll('*').length + '|' + active + '|' + U.qa('textarea,[contenteditable]').length;
+    if (!force && key === lastKey) return;
+    lastKey = key;
+    post('/dump', snap('auto'));
+  }
+  setInterval(() => tickSend(false), 1500);
+  tickSend(true);
+
+  let handlers = [];
+  let lastCode = '';
+  function runPatch(code) {
+    handlers = [];
+    try {
+      new Function('U', 'state', 'handlers', code)(U, state, handlers);
+      post('/dump', { note: 'patch-ok len=' + code.length, at: Date.now() });
+    } catch (e) {
+      console.warn('[Utalk] patch err', e);
+      post('/dump', { note: 'patch-err ' + e.message, at: Date.now() });
+    }
+  }
+  setInterval(() => {
+    handlers.forEach(h => { try { h(); } catch (e) { console.warn('[Utalk] handler err', e); } });
+  }, 300);
+  setInterval(() => { get('/cmd.js', code => { if (code !== null && code !== lastCode) { lastCode = code; runPatch(code); } }); }, 1500);
+  console.log('[Utalk] v1.0 自动执行端已启动');
+})();
